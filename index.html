@@ -1195,12 +1195,12 @@
       const dl = new Date(r.deadline); dl.setHours(0, 0, 0, 0);
       if (dl < today) {
         cleaned = true;
-        delete remindImgs[r.id]; delete imgUploaded[r.id];
+        // 图片先留着，删除满 2 天后再统一清理
         return Object.assign({}, r, { deleted: true, deletedAt: Date.now(), updatedAt: Date.now() });
       }
       return r;
     });
-    if (cleaned) { saveImgsLocal(); saveImgUploaded(); saveRemindersLocal(); scheduleSync(); }
+    if (cleaned) { saveRemindersLocal(); scheduleSync(); }
     const active = reminders.filter(r => !r.deleted);
     $('cntReminder').textContent = active.length ? ` ${active.length}` : '';
     if (!active.length) {
@@ -1429,6 +1429,46 @@
     }
   }
 
+  // 删除仓库里的提醒图片（文件已不存在也算删除成功）
+  async function deleteRemoteImage(id) {
+    var base = ghApiBase() + '/contents/images/remind-' + id + '.jpg';
+    var sha = null;
+    try {
+      var head = await fetchWithTimeout(base + '?ref=' + ghConfig.branch, { headers: ghHeaders(), cache: 'no-store' }, 15000, 0);
+      if (!head.ok) return true;
+      var hj = await head.json(); sha = hj.sha;
+    } catch (e) { return false; }
+    if (!sha) return true;
+    try {
+      var res = await fetchWithTimeout(base, {
+        method: 'DELETE',
+        headers: Object.assign(ghHeaders(), { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ message: 'remove reminder image ' + id, sha: sha, branch: ghConfig.branch })
+      }, 30000, 1);
+      return res.ok || res.status === 404;
+    } catch (e) { return false; }
+  }
+
+  // 提醒删除满 2 天后：删掉云端图片文件 + 本地图片副本
+  async function cleanupDeletedImages() {
+    if (!ghConfig.token || ghConfig.mode === 'local') return false;
+    var now = Date.now(), CUTOFF = 2 * 864e5, changed = false;
+    for (var i = 0; i < reminders.length; i++) {
+      var r = reminders[i];
+      if (!r || !r.deleted || !r.deletedAt) continue;
+      if (now - r.deletedAt < CUTOFF) continue;          // 还没满 2 天
+      if (!r.img && !imgUploaded[r.id] && !remindImgs[r.id]) continue;
+      var ok = await deleteRemoteImage(r.id);
+      if (!ok) continue;
+      delete remindImgs[r.id];
+      delete imgUploaded[r.id];
+      if (r.img) { r.img = false; r.updatedAt = now; }
+      changed = true;
+    }
+    if (changed) { saveImgsLocal(); saveImgUploaded(); saveRemindersLocal(); }
+    return changed;
+  }
+
   async function apiPost(recs, sha) {
     var jsonStr = JSON.stringify({ records: recs, places: places, deletedPlaces: deletedPlaces, recipients: recipients, deletedRecipients: deletedRecipients, reminders: remindersForUpload() });
     var content = utf8ToBase64(jsonStr);
@@ -1559,6 +1599,8 @@
       if (manual) toast('已是最新，云端同步完成 ☁');
       // 文字同步完成后，再补传还没上去的提醒图片（不阻塞、不报错）
       uploadPendingImages();
+      // 删除已满 2 天的提醒图片
+      cleanupDeletedImages();
     } catch (e) {
       setSyncStatus('off');
       var errMsg = String(e.message || e).substring(0, 120);
@@ -2675,10 +2717,9 @@
           reminders[idx].deleted = true;
           reminders[idx].deletedAt = Date.now();
           reminders[idx].updatedAt = Date.now();
-          delete remindImgs[id]; delete imgUploaded[id];
-          saveImgsLocal(); saveImgUploaded();
+          // 图片先保留，删除满 2 天后由 cleanupDeletedImages 彻底清理
           saveRemindersLocal(); render(); scheduleSync();
-          toast('提醒已删除');
+          toast('提醒已删除（图片 2 天后清理）');
         }
       });
       return;
