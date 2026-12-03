@@ -1465,6 +1465,20 @@
       if (r.img) { r.img = false; r.updatedAt = now; }
       changed = true;
     }
+    // 兜底：本机存了图片，但对应提醒已经不存在（墓碑也已过期）→ 视为孤儿图，清掉
+    var known = {}, ids = Object.keys(remindImgs).concat(Object.keys(imgUploaded));
+    reminders.forEach(function(r) { if (r && r.id) known[r.id] = 1; });
+    var seen = {};
+    for (var k = 0; k < ids.length; k++) {
+      var oid = ids[k];
+      if (!oid || seen[oid] || known[oid]) continue;
+      seen[oid] = 1;
+      if (await deleteRemoteImage(oid)) {
+        delete remindImgs[oid];
+        delete imgUploaded[oid];
+        changed = true;
+      }
+    }
     if (changed) { saveImgsLocal(); saveImgUploaded(); saveRemindersLocal(); }
     return changed;
   }
