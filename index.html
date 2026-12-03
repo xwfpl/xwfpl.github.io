@@ -1188,19 +1188,20 @@
     // 自动清理已过期的提醒（直接删除，不留存）
     const today = new Date(); today.setHours(0, 0, 0, 0);
     let cleaned = false;
-    reminders = reminders.filter(r => {
-      if (r.deleted) return false;
+    // 过期提醒打墓碑后删除：不显示、不留存，同时告诉云端也删掉，
+    // 否则下次同步会把它从云端拉回来，造成反复同步。
+    reminders = reminders.map(r => {
+      if (r.deleted) return r;
       const dl = new Date(r.deadline); dl.setHours(0, 0, 0, 0);
       if (dl < today) {
         cleaned = true;
         delete remindImgs[r.id]; delete imgUploaded[r.id];
-        return false;
+        return Object.assign({}, r, { deleted: true, deletedAt: Date.now(), updatedAt: Date.now() });
       }
-      return true;
+      return r;
     });
-    if (cleaned) { saveImgsLocal(); saveImgUploaded(); }
-    if (cleaned) { saveRemindersLocal(); scheduleSync(); }
-    const active = reminders;
+    if (cleaned) { saveImgsLocal(); saveImgUploaded(); saveRemindersLocal(); scheduleSync(); }
+    const active = reminders.filter(r => !r.deleted);
     $('cntReminder').textContent = active.length ? ` ${active.length}` : '';
     if (!active.length) {
       el.innerHTML = `<div class="empty">
