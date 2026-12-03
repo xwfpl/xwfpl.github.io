@@ -1084,6 +1084,52 @@
   let reminders = loadReminders();
   let editingReminderId = null;
 
+  /* ---------- 提醒图片独立存放 ----------
+     图片 base64 不再写进同步数据（否则同步文件会从 100KB 涨到 650KB），
+     改为：本机存在本地，云端存成仓库里的 images/remind-<id>.jpg。
+     同步记录里只留 img=true 和 imgVer（版本号，用于刷新缓存）。 */
+  const IMGS_KEY = 'pickup_remind_imgs_v1';
+  const IMG_UP_KEY = 'pickup_remind_img_uploaded_v1';
+  let remindImgs = {};
+  try { remindImgs = JSON.parse(localStorage.getItem(IMGS_KEY)) || {}; } catch (e) { remindImgs = {}; }
+  let imgUploaded = {};
+  try { imgUploaded = JSON.parse(localStorage.getItem(IMG_UP_KEY)) || {}; } catch (e) { imgUploaded = {}; }
+  function saveImgsLocal() { try { localStorage.setItem(IMGS_KEY, JSON.stringify(remindImgs)); } catch (e) {} }
+  function saveImgUploaded() { try { localStorage.setItem(IMG_UP_KEY, JSON.stringify(imgUploaded)); } catch (e) {} }
+
+  function siteBase() {
+    const o = String(ghConfig.owner || '').toLowerCase();
+    const rp = String(ghConfig.repo || '').toLowerCase();
+    return rp === o + '.github.io'
+      ? 'https://' + o + '.github.io/'
+      : 'https://' + o + '.github.io/' + ghConfig.repo + '/';
+  }
+  // 云端图片地址（带版本号刷新 CDN 缓存）
+  function imgUrlFor(id, ver) {
+    return siteBase() + 'images/remind-' + id + '.jpg' + (ver ? '?v=' + ver : '');
+  }
+  // 取某条提醒可显示的图片：优先本机数据，其次云端地址
+  function imgSrcFor(r) {
+    if (!r) return '';
+    if (remindImgs[r.id]) return remindImgs[r.id];
+    if (r.img) return imgUrlFor(r.id, r.imgVer);
+    return '';
+  }
+  // 老数据迁移：把记录里内联的 base64 图片搬到本地图片库
+  function migrateReminderImages() {
+    let changed = false;
+    reminders.forEach(r => {
+      if (typeof r.image === 'string' && r.image.indexOf('data:') === 0) {
+        if (!remindImgs[r.id]) remindImgs[r.id] = r.image;
+        r.img = true;
+        if (!r.imgVer) r.imgVer = r.updatedAt || Date.now();
+        delete r.image;
+        changed = true;
+      }
+    });
+    if (changed) { saveImgsLocal(); saveRemindersLocal(); }
+  }
+
   function mergeReminders(local, cloud) {
     const map = new Map();
     const put = r => {
@@ -1145,9 +1191,14 @@
     reminders = reminders.filter(r => {
       if (r.deleted) return false;
       const dl = new Date(r.deadline); dl.setHours(0, 0, 0, 0);
-      if (dl < today) { cleaned = true; return false; }
+      if (dl < today) {
+        cleaned = true;
+        delete remindImgs[r.id]; delete imgUploaded[r.id];
+        return false;
+      }
       return true;
     });
+    if (cleaned) { saveImgsLocal(); saveImgUploaded(); }
     if (cleaned) { saveRemindersLocal(); scheduleSync(); }
     const active = reminders;
     $('cntReminder').textContent = active.length ? ` ${active.length}` : '';
@@ -1163,7 +1214,7 @@
     el.innerHTML = active.map(r => {
       const cd = countdownText(r.deadline);
       const cardCls = cd.cls === 'urgent' ? 'urgent' : '';
-      const imgIcon = r.image ? ' 📷' : '';
+      const imgIcon = (r.img || remindImgs[r.id]) ? ' 📷' : '';
       return `<div class="remind-card ${cardCls}">
         <div class="remind-body">
           <div class="remind-info">
@@ -1259,8 +1310,8 @@
   }
   function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
   async function fetchWithTimeout(url, options, ms, retries) {
-    ms = ms || 45000;                        // 默认 45 秒（移动网络较慢）
-    retries = (retries == null) ? 2 : retries;
+    ms = ms || 20000;                        // 默认 20 秒，失败快点报错而不是干等
+    retries = (retries == null) ? 1 : retries;
     var attempt = 0, lastErr = null;
     while (attempt <= retries) {
       attempt++;
@@ -1311,17 +1362,74 @@
 
   async function apiGet() {
     var url = ghApiBase() + '/contents/' + ghConfig.dataFile + '?ref=' + ghConfig.branch;
-    var res = await fetchWithTimeout(url, { headers: ghHeaders(), cache: 'no-store' }, 45000);
+    var res = await fetchWithTimeout(url, { headers: ghHeaders(), cache: 'no-store' }, 20000);
     if (res.status === 404) return { records: [], places: [], deletedPlaces: [], recipients: [], deletedRecipients: [], reminders: [], _sha: null };
     if (!res.ok) throw new Error('GET failed: ' + res.status);
     var data = await res.json();
     var raw = data.content ? data.content.replace(/\n/g, '') : '';
     var content = raw ? base64ToUtf8(raw) : '{}';
     var parsed = JSON.parse(content);
-    return { records: parsed.records || [], places: parsed.places || [], deletedPlaces: parsed.deletedPlaces || [], recipients: parsed.recipients || [], deletedRecipients: parsed.deletedRecipients || [], reminders: parsed.reminders || [], _sha: data.sha };
+    // 兼容旧数据：云端若还带内联 base64 图片，搬到本地图片库并从记录里剔除
+    var cloudRems = parsed.reminders || [];
+    var gotInline = false;
+    cloudRems.forEach(function(r) {
+      if (typeof r.image === 'string' && r.image.indexOf('data:') === 0) {
+        if (!remindImgs[r.id]) remindImgs[r.id] = r.image;
+        r.img = true;
+        if (!r.imgVer) r.imgVer = r.updatedAt || Date.now();
+        delete r.image;
+        gotInline = true;
+      }
+    });
+    if (gotInline) saveImgsLocal();
+    return { records: parsed.records || [], places: parsed.places || [], deletedPlaces: parsed.deletedPlaces || [], recipients: parsed.recipients || [], deletedRecipients: parsed.deletedRecipients || [], reminders: cloudRems, _sha: data.sha, _hadInline: gotInline };
   }
+  // 上传用的提醒记录：永远剔除内联图片，只带 img/imgVer 标记
+  function remindersForUpload() {
+    return reminders.map(r => {
+      const o = Object.assign({}, r);
+      delete o.image;
+      return o;
+    });
+  }
+
+  // 把一张图片上传到仓库 images/ 目录（覆盖式更新）
+  async function uploadOneImage(id, dataUrl) {
+    var m = /^data:image\/[a-zA-Z0-9.+-]+;base64,([\s\S]+)$/.exec(dataUrl || '');
+    if (!m) return false;
+    var base = ghApiBase() + '/contents/images/remind-' + id + '.jpg';
+    var sha = null;
+    try {
+      var head = await fetchWithTimeout(base + '?ref=' + ghConfig.branch, { headers: ghHeaders(), cache: 'no-store' }, 15000, 0);
+      if (head.ok) { var hj = await head.json(); sha = hj.sha; }
+    } catch (e) { /* 文件不存在则新建 */ }
+    var bodyObj = { message: 'image ' + id, content: m[1], branch: ghConfig.branch };
+    if (sha) bodyObj.sha = sha;
+    var res = await fetchWithTimeout(base, {
+      method: 'PUT',
+      headers: Object.assign(ghHeaders(), { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(bodyObj)
+    }, 30000, 1);
+    return res.ok;
+  }
+
+  // 同步末尾：只上传「本机有图但还没传过（或版本变了）」的图片
+  async function uploadPendingImages() {
+    for (var i = 0; i < reminders.length; i++) {
+      var r = reminders[i];
+      if (!r || !r.img || r.deleted) continue;
+      var ver = r.imgVer || r.updatedAt || 0;
+      if (imgUploaded[r.id] === ver) continue;
+      var data = remindImgs[r.id];
+      if (!data) continue;              // 本机没图，交给有图的设备上传
+      try {
+        if (await uploadOneImage(r.id, data)) { imgUploaded[r.id] = ver; saveImgUploaded(); }
+      } catch (e) { /* 图片失败不影响文字同步 */ }
+    }
+  }
+
   async function apiPost(recs, sha) {
-    var jsonStr = JSON.stringify({ records: recs, places: places, deletedPlaces: deletedPlaces, recipients: recipients, deletedRecipients: deletedRecipients, reminders: reminders });
+    var jsonStr = JSON.stringify({ records: recs, places: places, deletedPlaces: deletedPlaces, recipients: recipients, deletedRecipients: deletedRecipients, reminders: remindersForUpload() });
     var content = utf8ToBase64(jsonStr);
     var putUrl = ghApiBase() + '/contents/' + ghConfig.dataFile;
     var bodyObj = { message: 'sync pickup codes', content: content, branch: ghConfig.branch };
@@ -1331,7 +1439,7 @@
       method: 'PUT',
       headers: Object.assign(ghHeaders(), { 'Content-Type': 'application/json' }),
       body: body
-    }, 60000);
+    }, 30000);
     if (!res.ok) {
       var errText = '';
       try { var errData = await res.json(); errText = errData.message || ''; } catch(e2) {}
@@ -1410,7 +1518,8 @@
         || JSON.stringify(deletedPlaces) !== JSON.stringify(cloud.deletedPlaces || [])
         || JSON.stringify(recipients) !== JSON.stringify(cloud.recipients || [])
         || JSON.stringify(deletedRecipients) !== JSON.stringify(cloud.deletedRecipients || [])
-        || remSig(reminders) !== remSig(cloud.reminders || []);
+        || remSig(reminders) !== remSig(cloud.reminders || [])
+        || !!cloud._hadInline;   // 云端还带内联图片 → 强制重传，把大文件瘦身
       if (needUpload) {
         try {
           await apiPost(merged, cloud._sha);
@@ -1447,6 +1556,8 @@
       if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
       stopSyncWatchdog();
       if (manual) toast('已是最新，云端同步完成 ☁');
+      // 文字同步完成后，再补传还没上去的提醒图片（不阻塞、不报错）
+      uploadPendingImages();
     } catch (e) {
       setSyncStatus('off');
       var errMsg = String(e.message || e).substring(0, 120);
@@ -1465,7 +1576,7 @@
   function scheduleSync() {
     if (!ghConfig.token || ghConfig.mode === 'local') return;
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(function() { syncNow(false); }, 120000);  // 2分钟后自动同步
+    syncTimer = setTimeout(function() { syncNow(false); }, 4000);  // 改完 4 秒就同步
   }
 
   /* 断连自愈看门狗 */
@@ -2458,6 +2569,24 @@
 
   /* ================= 提醒表单 ================= */
   let remindImgData = null;
+  let remindImgTouched = false;   // 用户是否主动改过图片（没改就不要动原图）
+  // 把表单里的图片落到记录 + 本地图库
+  function applyReminderImage(r, dataUrl, now) {
+    if (dataUrl) {
+      const changed = remindImgs[r.id] !== dataUrl;
+      remindImgs[r.id] = dataUrl;
+      r.img = true;
+      if (changed) { r.imgVer = now; delete imgUploaded[r.id]; saveImgUploaded(); }
+      if (!r.imgVer) r.imgVer = now;
+      saveImgsLocal();
+    } else {
+      delete remindImgs[r.id];
+      delete imgUploaded[r.id];
+      saveImgUploaded(); saveImgsLocal();
+      r.img = false;
+      r.imgVer = now;
+    }
+  }
   function openRemindForm(rec) {
     editingReminderId = rec ? rec.id : null;
     $('remindTitle').textContent = rec ? '编辑提醒' : '⏰ 新建提醒';
@@ -2469,9 +2598,11 @@
     } else {
       $('inRemindDeadline').value = '';
     }
-    remindImgData = (rec && rec.image) || null;
-    if (remindImgData) {
-      $('remindImgPreview').src = remindImgData;
+    remindImgTouched = false;
+    remindImgData = rec ? (remindImgs[rec.id] || null) : null;
+    const previewSrc = rec ? imgSrcFor(rec) : '';
+    if (previewSrc) {
+      $('remindImgPreview').src = previewSrc;
       $('remindImgPreview').style.display = 'block';
       $('remindImgPlaceholder').style.display = 'none';
       $('remindImgRemove').style.display = 'block';
@@ -2483,7 +2614,7 @@
     $('remindMask').classList.add('show');
     setTimeout(() => $('inRemindName').focus(), 260);
   }
-  function closeRemindForm() { $('remindMask').classList.remove('show'); editingReminderId = null; remindImgData = null; }
+  function closeRemindForm() { $('remindMask').classList.remove('show'); editingReminderId = null; remindImgData = null; remindImgTouched = false; }
 
   $('remindClose').addEventListener('click', closeRemindForm);
   $('remindMask').addEventListener('click', e => { if (e.target === $('remindMask')) closeRemindForm(); });
@@ -2493,6 +2624,7 @@
     if (!file) return;
     compressImage(file, data => {
       remindImgData = data;
+      remindImgTouched = true;
       $('remindImgPreview').src = data;
       $('remindImgPreview').style.display = 'block';
       $('remindImgPlaceholder').style.display = 'none';
@@ -2503,6 +2635,7 @@
   $('remindImgRemove').addEventListener('click', e => {
     e.stopPropagation();
     remindImgData = null;
+    remindImgTouched = true;
     $('remindImgPreview').style.display = 'none';
     $('remindImgPlaceholder').style.display = 'block';
     $('remindImgRemove').style.display = 'none';
@@ -2516,9 +2649,14 @@
     const now = Date.now();
     if (editingReminderId) {
       const r = reminders.find(x => x.id === editingReminderId);
-      if (r) { r.title = name; r.deadline = deadline; r.image = remindImgData || null; r.updatedAt = now; }
+      if (r) {
+        r.title = name; r.deadline = deadline; r.updatedAt = now;
+        if (remindImgTouched) applyReminderImage(r, remindImgData, now);
+      }
     } else {
-      reminders.push({ id: uid(), title: name, deadline: deadline, image: remindImgData || null, createdAt: now, updatedAt: now });
+      const nr = { id: uid(), title: name, deadline: deadline, createdAt: now, updatedAt: now };
+      if (remindImgTouched && remindImgData) applyReminderImage(nr, remindImgData, now);
+      reminders.push(nr);
     }
     saveRemindersLocal(); closeRemindForm(); render(); scheduleSync();
     toast('提醒已保存 ⏰');
@@ -2536,6 +2674,8 @@
           reminders[idx].deleted = true;
           reminders[idx].deletedAt = Date.now();
           reminders[idx].updatedAt = Date.now();
+          delete remindImgs[id]; delete imgUploaded[id];
+          saveImgsLocal(); saveImgUploaded();
           saveRemindersLocal(); render(); scheduleSync();
           toast('提醒已删除');
         }
@@ -2549,8 +2689,9 @@
       if (nameEl && nameEl.textContent.indexOf('📷') >= 0) {
         const id = card.querySelector('[data-remind-del]').dataset.remindDel;
         const r = reminders.find(x => x.id === id && !x.deleted);
-        if (r && r.image) {
-          $('remindBigImg').src = r.image;
+        const src = imgSrcFor(r);
+        if (src) {
+          $('remindBigImg').src = src;
           $('remindBigMask').classList.add('show');
         }
       }
@@ -2560,13 +2701,14 @@
   $('remindBigClose').addEventListener('click', e => { e.stopPropagation(); $('remindBigMask').classList.remove('show'); });
 
   /* ================= 初始化 ================= */
+  migrateReminderImages();   // 老数据：把内联图片搬到本地图库
   renderLocTags();
   renderRecipientTags();
   render();
   if (ghConfig.token && ghConfig.mode !== 'local') {
     setSyncStatus('busy');
     syncNow(false);
-    setInterval(() => { syncNow(false); }, 120000);  // 每2分钟自动同步
+    setInterval(() => { syncNow(false); }, 300000);  // 每5分钟兜底全量同步
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { syncNow(false); } });
     window.addEventListener('online', () => { syncNow(false); });
     window.addEventListener('pageshow', (e) => { if (e.persisted) { syncing = false; syncNow(false); } });
